@@ -1,0 +1,118 @@
+<view class="container">
+  <view class="user-card">
+    <view class="user-info" bindtap="editNickname">
+      <view class="avatar-container" bindtap="chooseAvatar">
+        <image wx:if="{{userInfo.avatar}}" class="avatar" src="{{userInfo.avatar}}" mode="aspectFill" />
+        <view wx:else class="avatar-placeholder">
+          <text class="avatar-icon">👤</text>
+        </view>
+        <view class="avatar-edit">
+          <text class="edit-icon">📷</text>
+        </view>
+      </view>
+      <view class="user-detail">
+        <view class="nickname">{{userInfo.nickname || '美食探索者'}}</view>
+        <view class="user-id">ID: {{userInfo.openId ? userInfo.openId.slice(-8) : '未登录'}}</view>
+      </view>
+      <view class="edit-icon-wrapper">✏️</view>
+    </view>
+
+    <view class="goal-info" bindtap="showGoalPicker">
+      <view class="goal-label">当前健身目标</view>
+      <view class="goal-display">
+        <text class="goal-icon">{{fitnessGoal === 'FAT_LOSS' ? '🔥' : fitnessGoal === 'MUSCLE_GAIN' ? '💪' : '⚖️'}}</text>
+        <text class="goal-text">{{getGoalLabel(fitnessGoal)}}</text>
+        <text class="goal-arrow">›</text>
+      </view>
+    </view>
+  </view>
+
+  <view class="stats-card">
+    <view class="stats-row">
+      <view class="stat-item">
+        <view class="stat-icon">🍽️</view>
+        <view class="stat-value">{{statistics.totalMeals}}</view>
+        <view class="stat-label">记录餐次</view>
+      </view>
+      <view class="stat-item">
+        <view class="stat-icon">🔥</view>
+        <view class="stat-value">{{Math.round(statistics.totalCalories / 1000)}}k</view>
+        <view class="stat-label">累计热量</view>
+      </view>
+      <view class="stat-item">
+        <view class="stat-icon">⭐</view>
+        <view class="stat-value">{{statistics.avgHealthScore}}</view>
+        <view class="stat-label">平均评分</view>
+      </view>
+      <view class="stat-item">
+        <view class="stat-icon">🔥</view>
+        <view class="stat-value">{{statistics.streakDays}}</view>
+        <view class="stat-label">连续打卡</view>
+      </view>
+    </view>
+  </view>
+
+  <view class="menu-section">
+    <view class="menu-card">
+      <view 
+        wx:for="{{menuItems}}" 
+        wx:key="id" 
+        class="menu-item"
+        data-id="{{item.id}}"
+        bindtap="onMenuTap"
+      >
+        <view class="menu-left">
+          <text class="menu-icon">{{item.icon}}</text>
+          <text class="menu-title">{{item.title}}</text>
+        </view>
+        <view class="menu-right">
+          <text wx:if="{{item.value}}" class="menu-value">{{item.value}}</text>
+          <text wx:if="{{item.arrow}}" class="menu-arrow">›</text>
+        </view>
+      </view>
+    </view>
+  </view>
+
+  <view class="action-section">
+    <view class="action-item" bindtap="shareApp">
+      <text class="action-icon">📤</text>
+      <text class="action-text">分享给好友</text>
+    </view>
+    <view class="action-item" bindtap="clearCache">
+      <text class="action-icon">🗑️</text>
+      <text class="action-text">清除缓存</text>
+    </view>
+  </view>
+
+  <view class="version-info">
+    <text class="version-text">智荟食光 v1.0.0</text>
+  </view>
+
+  <view wx:if="{{showGoalPicker}}" class="picker-mask" bindtap="hideGoalPicker">
+    <view class="picker-container" catchtap="stopPropagation">
+      <view class="picker-header">
+        <view class="picker-title">选择健身目标</view>
+        <view class="picker-close" bindtap="hideGoalPicker">✕</view>
+      </view>
+      
+      <view class="picker-content">
+        <view 
+          wx:for="{{goals}}" 
+          wx:key="value" 
+          class="goal-option {{fitnessGoal === item.value ? 'selected' : ''}}"
+          data-goal="{{item.value}}"
+          bindtap="selectGoal"
+        >
+          <view class="goal-option-left">
+            <view class="goal-option-icon">{{item.icon}}</view>
+            <view class="goal-option-info">
+              <view class="goal-option-title">{{item.label}}</view>
+              <view class="goal-option-desc">{{item.desc}}</view>
+            </view>
+          </view>
+          <view wx:if="{{fitnessGoal === item.value}}" class="goal-option-check">✓</view>
+        </view>
+      </view>
+    </view>
+  </view>
+</view>

@@ -1,0 +1,128 @@
+server:
+  port: 8080
+  servlet:
+    context-path: /api
+
+spring:
+  application:
+    name: zhi-hui-shi-guang
+  
+  datasource:
+    url: jdbc:h2:mem:testdb;DB_CLOSE_DELAY=-1;DB_CLOSE_ON_EXIT=FALSE
+    driver-class-name: org.h2.Driver
+    username: sa
+    password: 
+  
+  h2:
+    console:
+      enabled: true
+      path: /h2-console
+  
+  jpa:
+    hibernate:
+      ddl-auto: update
+    show-sql: true
+    properties:
+      hibernate:
+        format_sql: true
+  
+  data:
+    redis:
+      host: localhost
+      port: 6379
+      password: 
+      database: 0
+      timeout: 10000ms
+      lettuce:
+        pool:
+          max-active: 8
+          max-wait: -1ms
+          max-idle: 8
+          min-idle: 0
+  
+  servlet:
+    multipart:
+      max-file-size: 10MB
+      max-request-size: 20MB
+
+springdoc:
+  api-docs:
+    path: /api-docs
+  swagger-ui:
+    path: /swagger-ui.html
+
+djl:
+  model:
+    food101:
+      name: food101_resnet50
+      artifact-id: resnet50
+      input-height: 224
+      input-width: 224
+      input-channels: 3
+      threshold: 0.5
+
+image:
+  compression:
+    quality: 0.8
+    max-width: 1024
+    max-height: 1024
+
+logging:
+  level:
+    com.zhihuishiguang: DEBUG
+    ai.djl: INFO
+
+health:
+  score:
+    rating-weights:
+      excellent: 8.0
+      good: 4.0
+      fair: 0.0
+      poor: -5.0
+    macro-weights:
+      food-rating-weight: 0.6
+      macro-ratio-weight: 0.4
+      after-macro-weight: 0.85
+      sodium-weight: 0.15
+    sodium:
+      daily-limit: 2300.0
+      excellent-limit: 1.0
+      good-limit: 1.5
+      fair-limit: 2.0
+      excellent-score: 100.0
+      good-score: 70.0
+      fair-score: 40.0
+      poor-score: 10.0
+    macro-targets:
+      base-score: 50.0
+      protein-reward: 20.0
+      carbs-reward: 20.0
+      fat-reward: 10.0
+      fat-loss:
+        protein-min: 0.30
+        protein-max: 0.40
+        carbs-min: 0.25
+        carbs-max: 0.35
+        fat-min: 0.25
+        fat-max: 0.35
+      muscle-gain:
+        protein-min: 0.25
+        protein-max: 0.35
+        carbs-min: 0.40
+        carbs-max: 0.55
+        fat-min: 0.15
+        fat-max: 0.25
+      balanced:
+        protein-min: 0.20
+        protein-max: 0.30
+        carbs-min: 0.40
+        carbs-max: 0.50
+        fat-min: 0.25
+        fat-max: 0.35
+    feedback:
+      excellent-threshold: 80.0
+      good-threshold: 60.0
+      fair-threshold: 40.0
+      severe-deviation: 0.15
+      moderate-deviation: 0.10
+      mild-deviation: 0.05
