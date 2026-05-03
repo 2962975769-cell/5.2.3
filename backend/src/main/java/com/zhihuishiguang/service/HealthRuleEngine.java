@@ -1,15 +1,19 @@
 package com.zhihuishiguang.service;
 
+import com.zhihuishiguang.config.HealthScoreProperties;
 import com.zhihuishiguang.entity.MealItem;
 import com.zhihuishiguang.entity.MealRecord;
 import com.zhihuishiguang.entity.NutritionData;
 import com.zhihuishiguang.entity.User;
 import com.zhihuishiguang.repository.NutritionDataRepository;
+import com.zhihuishiguang.service.replacement.ReplacementStrategy;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.util.CollectionUtils;
 
 import java.util.*;
+import java.util.stream.Collectors;
 
 @Slf4j
 @Service
@@ -18,29 +22,47 @@ public class HealthRuleEngine {
     @Autowired
     private NutritionDataRepository nutritionDataRepository;
 
+    @Autowired
+    private HealthScoreProperties healthScoreProperties;
+
+    @Autowired
+    private List<ReplacementStrategy> replacementStrategies;
+
     public HealthAnalysis analyzeMeal(MealRecord mealRecord, User user) {
         log.info("开始分析用餐记录，用户目标: {}", user.getFitnessGoal());
         
+        if (mealRecord == null) {
+            log.warn("用餐记录为空，返回默认分析结果");
+            return createEmptyAnalysis();
+        }
+        
+        if (user == null) {
+            log.warn("用户信息为空，使用默认均衡目标");
+            user = createDefaultUser();
+        }
+
         HealthAnalysis analysis = new HealthAnalysis();
         
-        double totalCalories = mealRecord.getTotalCalories();
-        double totalProtein = mealRecord.getTotalProtein();
-        double totalFat = mealRecord.getTotalFat();
-        double totalCarbs = mealRecord.getTotalCarbohydrates();
+        double totalCalories = mealRecord.getTotalCalories() != null ? mealRecord.getTotalCalories() : 0.0;
+        double totalProtein = mealRecord.getTotalProtein() != null ? mealRecord.getTotalProtein() : 0.0;
+        double totalFat = mealRecord.getTotalFat() != null ? mealRecord.getTotalFat() : 0.0;
+        double totalCarbs = mealRecord.getTotalCarbohydrates() != null ? mealRecord.getTotalCarbohydrates() : 0.0;
         
         MacroRatio macroRatio = calculateMacroRatio(totalProtein, totalFat, totalCarbs);
         analysis.setMacroRatio(macroRatio);
         
-        double healthScore = calculateHealthScore(mealRecord, user, macroRatio);
+        Map<String, NutritionData> nutritionCache = batchLoadNutritionData(mealRecord);
+        
+        double healthScore = calculateHealthScore(mealRecord, user, macroRatio, nutritionCache);
         analysis.setHealthScore(healthScore);
         
-        String feedback = generateFeedback(healthScore, macroRatio, user);
+        String feedback = generateDetailedFeedback(healthScore, macroRatio, user);
         analysis.setFeedback(feedback);
         
         String goalAlignment = checkGoalAlignment(macroRatio, user.getFitnessGoal());
         analysis.setGoalAlignment(goalAlignment);
         
-        List<FoodReplacement> replacements = generateReplacements(mealRecord, user);
+        List<FoodReplacement> replacements = generateReplacements(mealRecord, user, nutritionCache);
         analysis.setReplacements(replacements);
         
         log.info("用餐分析完成，健康评分: {}", healthScore);
@@ -49,9 +71,20 @@ public class HealthRuleEngine {
     }
 
     public MacroRatio calculateMacroRatio(double protein, double fat, double carbs) {
+        if (Double.isNaN(protein) || Double.isNaN(fat) || Double.isNaN(carbs) ||
+            Double.isInfinite(protein) || Double.isInfinite(fat) || Double.isInfinite(carbs)) {
+            log.warn("宏量营养素参数包含无效值，返回默认比例");
+            return new MacroRatio(0.0, 0.0, 0.0);
+        }
+        
+        protein = Math.max(0.0, protein);
+        fat = Math.max(0.0, fat);
+        carbs = Math.max(0.0, carbs);
+        
         double totalMacroGrams = protein + fat + carbs;
         
-        if (totalMacroGrams == 0) {
+        if (totalMacroGrams <= 0.001) {
+            log.debug("总宏量营养素为零，返回默认比例");
             return new MacroRatio(0.0, 0.0, 0.0);
         }
         
@@ -60,315 +93,511 @@ public class HealthRuleEngine {
         double carbsCalories = carbs * 4;
         double totalCaloriesFromMacros = proteinCalories + fatCalories + carbsCalories;
         
-        if (totalCaloriesFromMacros == 0) {
+        if (totalCaloriesFromMacros <= 0.001) {
+            log.debug("宏量营养素总热量为零，返回默认比例");
             return new MacroRatio(0.0, 0.0, 0.0);
         }
         
-        double proteinPercentage = Math.round((proteinCalories / totalCaloriesFromMacros) * 100.0) / 100.0;
-        double fatPercentage = Math.round((fatCalories / totalCaloriesFromMacros) * 100.0) / 100.0;
-        double carbsPercentage = Math.round((carbsCalories / totalCaloriesFromMacros) * 100.0) / 100.0;
+        double proteinPercentage = roundToTwoDecimals(proteinCalories / totalCaloriesFromMacros);
+        double fatPercentage = roundToTwoDecimals(fatCalories / totalCaloriesFromMacros);
+        double carbsPercentage = roundToTwoDecimals(carbsCalories / totalCaloriesFromMacros);
         
         return new MacroRatio(proteinPercentage, fatPercentage, carbsPercentage);
     }
 
-    public double calculateHealthScore(MealRecord mealRecord, User user, MacroRatio macroRatio) {
-        double score = 50.0;
+    private Map<String, NutritionData> batchLoadNutritionData(MealRecord mealRecord) {
+        if (mealRecord == null || CollectionUtils.isEmpty(mealRecord.getItems())) {
+            log.debug("没有用餐项目，返回空缓存");
+            return Collections.emptyMap();
+        }
         
-        for (MealItem item : mealRecord.getItems()) {
-            Optional<NutritionData> nutritionData = nutritionDataRepository.findByFoodName(item.getFoodName());
-            if (nutritionData.isPresent()) {
-                NutritionData.HealthRating rating = nutritionData.get().getHealthRating();
-                switch (rating) {
-                    case EXCELLENT:
-                        score += 8.0;
-                        break;
-                    case GOOD:
-                        score += 4.0;
-                        break;
-                    case FAIR:
-                        score += 0.0;
-                        break;
-                    case POOR:
-                        score -= 5.0;
-                        break;
+        Set<String> foodNames = mealRecord.getItems().stream()
+                .map(MealItem::getFoodName)
+                .filter(Objects::nonNull)
+                .filter(name -> !name.isEmpty())
+                .collect(Collectors.toSet());
+        
+        if (foodNames.isEmpty()) {
+            log.debug("没有有效的食物名称，返回空缓存");
+            return Collections.emptyMap();
+        }
+        
+        log.debug("批量查询 {} 种食物的营养数据", foodNames.size());
+        List<NutritionData> nutritionDataList = nutritionDataRepository.findByFoodNameIn(foodNames);
+        
+        Map<String, NutritionData> cache = nutritionDataList.stream()
+                .filter(data -> data.getFoodName() != null)
+                .collect(Collectors.toMap(
+                        NutritionData::getFoodName,
+                        data -> data,
+                        (existing, replacement) -> existing
+                ));
+        
+        log.debug("成功加载 {} 条营养数据到缓存", cache.size());
+        return cache;
+    }
+
+    public double calculateHealthScore(MealRecord mealRecord, User user, MacroRatio macroRatio) {
+        Map<String, NutritionData> cache = batchLoadNutritionData(mealRecord);
+        return calculateHealthScore(mealRecord, user, macroRatio, cache);
+    }
+
+    public double calculateHealthScore(MealRecord mealRecord, User user, MacroRatio macroRatio, 
+                                        Map<String, NutritionData> nutritionCache) {
+        if (mealRecord == null) {
+            log.warn("用餐记录为空，返回默认评分50.0");
+            return 50.0;
+        }
+        
+        double score = healthScoreProperties.getMacroTargets().getBaseScore();
+        int validItemCount = 0;
+        
+        HealthScoreProperties.RatingWeights ratingWeights = healthScoreProperties.getRatingWeights();
+        List<MealItem> items = mealRecord.getItems();
+        
+        if (!CollectionUtils.isEmpty(items)) {
+            for (MealItem item : items) {
+                String foodName = item.getFoodName();
+                if (foodName == null || foodName.isEmpty()) {
+                    continue;
                 }
+                
+                NutritionData nutritionData = nutritionCache.get(foodName);
+                if (nutritionData != null && nutritionData.getHealthRating() != null) {
+                    validItemCount++;
+                    
+                    switch (nutritionData.getHealthRating()) {
+                        case EXCELLENT:
+                            score += ratingWeights.getExcellent();
+                            break;
+                        case GOOD:
+                            score += ratingWeights.getGood();
+                            break;
+                        case FAIR:
+                            score += ratingWeights.getFair();
+                            break;
+                        case POOR:
+                            score += ratingWeights.getPoor();
+                            break;
+                    }
+                }
+            }
+            
+            if (validItemCount > 0) {
+                score = score / validItemCount;
             }
         }
         
-        if (mealRecord.getItems().size() > 0) {
-            score = score / mealRecord.getItems().size();
-        }
+        HealthScoreProperties.MacroWeights macroWeights = healthScoreProperties.getMacroWeights();
+        double macroScore = evaluateMacroRatio(macroRatio, user != null ? user.getFitnessGoal() : User.FitnessGoal.BALANCED);
+        score = (score * macroWeights.getFoodRatingWeight()) + (macroScore * macroWeights.getMacroRatioWeight());
         
-        double macroScore = evaluateMacroRatio(macroRatio, user.getFitnessGoal());
-        score = (score * 0.6) + (macroScore * 0.4);
-        
-        double sodiumScore = evaluateSodium(mealRecord);
-        score = (score * 0.85) + (sodiumScore * 0.15);
+        double sodiumScore = evaluateSodium(mealRecord, nutritionCache);
+        score = (score * macroWeights.getAfterMacroWeight()) + (sodiumScore * macroWeights.getSodiumWeight());
         
         score = Math.max(0.0, Math.min(100.0, score));
         
-        return Math.round(score * 10.0) / 10.0;
+        return roundToOneDecimal(score);
     }
 
     private double evaluateMacroRatio(MacroRatio macroRatio, User.FitnessGoal goal) {
-        double score = 50.0;
+        if (macroRatio == null) {
+            log.warn("宏量比例为空，返回默认评分50.0");
+            return healthScoreProperties.getMacroTargets().getBaseScore();
+        }
         
-        switch (goal) {
-            case FAT_LOSS:
-                if (macroRatio.getProteinPercentage() >= 0.30 && macroRatio.getProteinPercentage() <= 0.40) {
-                    score += 20.0;
-                }
-                if (macroRatio.getCarbohydratesPercentage() >= 0.25 && macroRatio.getCarbohydratesPercentage() <= 0.35) {
-                    score += 20.0;
-                }
-                if (macroRatio.getFatPercentage() >= 0.25 && macroRatio.getFatPercentage() <= 0.35) {
-                    score += 10.0;
-                }
-                break;
-                
-            case MUSCLE_GAIN:
-                if (macroRatio.getProteinPercentage() >= 0.25 && macroRatio.getProteinPercentage() <= 0.35) {
-                    score += 20.0;
-                }
-                if (macroRatio.getCarbohydratesPercentage() >= 0.40 && macroRatio.getCarbohydratesPercentage() <= 0.55) {
-                    score += 20.0;
-                }
-                if (macroRatio.getFatPercentage() >= 0.15 && macroRatio.getFatPercentage() <= 0.25) {
-                    score += 10.0;
-                }
-                break;
-                
-            case BALANCED:
-            default:
-                if (macroRatio.getProteinPercentage() >= 0.20 && macroRatio.getProteinPercentage() <= 0.30) {
-                    score += 20.0;
-                }
-                if (macroRatio.getCarbohydratesPercentage() >= 0.40 && macroRatio.getCarbohydratesPercentage() <= 0.50) {
-                    score += 20.0;
-                }
-                if (macroRatio.getFatPercentage() >= 0.25 && macroRatio.getFatPercentage() <= 0.35) {
-                    score += 10.0;
-                }
-                break;
+        double score = healthScoreProperties.getMacroTargets().getBaseScore();
+        HealthScoreProperties.TargetConfig targetConfig = getTargetConfig(goal);
+        HealthScoreProperties.MacroTargets targets = healthScoreProperties.getMacroTargets();
+        
+        if (isWithinRange(macroRatio.getProteinPercentage(), targetConfig.getProteinMin(), targetConfig.getProteinMax())) {
+            score += targets.getProteinReward();
+        }
+        
+        if (isWithinRange(macroRatio.getCarbohydratesPercentage(), targetConfig.getCarbsMin(), targetConfig.getCarbsMax())) {
+            score += targets.getCarbsReward();
+        }
+        
+        if (isWithinRange(macroRatio.getFatPercentage(), targetConfig.getFatMin(), targetConfig.getFatMax())) {
+            score += targets.getFatReward();
         }
         
         return Math.min(100.0, score);
     }
 
-    private double evaluateSodium(MealRecord mealRecord) {
-        double totalSodium = mealRecord.getItems().stream()
-                .mapToDouble(item -> {
-                    Optional<NutritionData> data = nutritionDataRepository.findByFoodName(item.getFoodName());
-                    return data.map(nutritionData -> nutritionData.getSodium() * item.getQuantity()).orElse(0.0);
-                })
-                .sum();
+    private HealthScoreProperties.TargetConfig getTargetConfig(User.FitnessGoal goal) {
+        HealthScoreProperties.MacroTargets targets = healthScoreProperties.getMacroTargets();
+        return switch (goal) {
+            case FAT_LOSS -> targets.getFatLoss();
+            case MUSCLE_GAIN -> targets.getMuscleGain();
+            case BALANCED -> targets.getBalanced();
+        };
+    }
+
+    private boolean isWithinRange(double value, double min, double max) {
+        return value >= min && value <= max;
+    }
+
+    private double evaluateSodium(MealRecord mealRecord, Map<String, NutritionData> nutritionCache) {
+        if (mealRecord == null || CollectionUtils.isEmpty(mealRecord.getItems())) {
+            log.debug("没有用餐项目，返回默认钠评分100.0");
+            return healthScoreProperties.getSodium().getExcellentScore();
+        }
         
-        double dailyLimit = 2300.0;
+        double totalSodium = 0.0;
+        HealthScoreProperties.SodiumConfig sodiumConfig = healthScoreProperties.getSodium();
+        
+        for (MealItem item : mealRecord.getItems()) {
+            String foodName = item.getFoodName();
+            if (foodName == null || foodName.isEmpty()) {
+                continue;
+            }
+            
+            NutritionData nutritionData = nutritionCache.get(foodName);
+            if (nutritionData != null && nutritionData.getSodium() != null) {
+                double quantity = item.getQuantity() != null ? item.getQuantity() : 1.0;
+                totalSodium += nutritionData.getSodium() * quantity;
+            }
+        }
+        
+        double dailyLimit = sodiumConfig.getDailyLimit();
         double mealLimit = dailyLimit / 3.0;
         
-        if (totalSodium <= mealLimit) {
-            return 100.0;
-        } else if (totalSodium <= mealLimit * 1.5) {
-            return 70.0;
-        } else if (totalSodium <= mealLimit * 2.0) {
-            return 40.0;
+        if (totalSodium <= mealLimit * sodiumConfig.getExcellentLimit()) {
+            return sodiumConfig.getExcellentScore();
+        } else if (totalSodium <= mealLimit * sodiumConfig.getGoodLimit()) {
+            return sodiumConfig.getGoodScore();
+        } else if (totalSodium <= mealLimit * sodiumConfig.getFairLimit()) {
+            return sodiumConfig.getFairScore();
         } else {
-            return 10.0;
+            return sodiumConfig.getPoorScore();
         }
     }
 
-    public String generateFeedback(double healthScore, MacroRatio macroRatio, User user) {
+    public String generateDetailedFeedback(double healthScore, MacroRatio macroRatio, User user) {
         StringBuilder feedback = new StringBuilder();
+        HealthScoreProperties.FeedbackConfig feedbackConfig = healthScoreProperties.getFeedback();
+        User.FitnessGoal goal = user != null ? user.getFitnessGoal() : User.FitnessGoal.BALANCED;
         
-        if (healthScore >= 80.0) {
+        if (healthScore >= feedbackConfig.getExcellentThreshold()) {
             feedback.append("太棒了！这是一顿非常健康的餐食。");
-        } else if (healthScore >= 60.0) {
+        } else if (healthScore >= feedbackConfig.getGoodThreshold()) {
             feedback.append("不错！这顿饭整体健康状况良好。");
-        } else if (healthScore >= 40.0) {
+        } else if (healthScore >= feedbackConfig.getFairThreshold()) {
             feedback.append("这顿饭有一些可以改进的地方。");
         } else {
             feedback.append("建议调整这顿饭的选择。");
         }
         
-        feedback.append(" 宏量营养素比例：蛋白质");
-        feedback.append(Math.round(macroRatio.getProteinPercentage() * 100));
-        feedback.append("%, 脂肪");
-        feedback.append(Math.round(macroRatio.getFatPercentage() * 100));
-        feedback.append("%, 碳水");
-        feedback.append(Math.round(macroRatio.getCarbohydratesPercentage() * 100));
-        feedback.append("%。");
+        feedback.append(" ");
+        
+        if (macroRatio != null) {
+            HealthScoreProperties.TargetConfig targetConfig = getTargetConfig(goal);
+            double severeDeviation = feedbackConfig.getSevereDeviation();
+            double moderateDeviation = feedbackConfig.getModerateDeviation();
+            double mildDeviation = feedbackConfig.getMildDeviation();
+            
+            double proteinDeviation = calculateDeviation(macroRatio.getProteinPercentage(), 
+                    targetConfig.getProteinMin(), targetConfig.getProteinMax());
+            double carbsDeviation = calculateDeviation(macroRatio.getCarbohydratesPercentage(),
+                    targetConfig.getCarbsMin(), targetConfig.getCarbsMax());
+            double fatDeviation = calculateDeviation(macroRatio.getFatPercentage(),
+                    targetConfig.getFatMin(), targetConfig.getFatMax());
+            
+            List<String> suggestions = new ArrayList<>();
+            
+            if (proteinDeviation >= severeDeviation) {
+                if (macroRatio.getProteinPercentage() < targetConfig.getProteinMin()) {
+                    suggestions.add(String.format("蛋白质摄入严重不足（当前%.0f%%，目标范围%.0f%%-%.0f%%）",
+                            macroRatio.getProteinPercentage() * 100,
+                            targetConfig.getProteinMin() * 100,
+                            targetConfig.getProteinMax() * 100));
+                } else {
+                    suggestions.add(String.format("蛋白质摄入严重超标（当前%.0f%%，目标范围%.0f%%-%.0f%%）",
+                            macroRatio.getProteinPercentage() * 100,
+                            targetConfig.getProteinMin() * 100,
+                            targetConfig.getProteinMax() * 100));
+                }
+            } else if (proteinDeviation >= moderateDeviation) {
+                if (macroRatio.getProteinPercentage() < targetConfig.getProteinMin()) {
+                    suggestions.add(String.format("蛋白质摄入略低（当前%.0f%%，目标范围%.0f%%-%.0f%%）",
+                            macroRatio.getProteinPercentage() * 100,
+                            targetConfig.getProteinMin() * 100,
+                            targetConfig.getProteinMax() * 100));
+                } else {
+                    suggestions.add(String.format("蛋白质摄入略高（当前%.0f%%，目标范围%.0f%%-%.0f%%）",
+                            macroRatio.getProteinPercentage() * 100,
+                            targetConfig.getProteinMin() * 100,
+                            targetConfig.getProteinMax() * 100));
+                }
+            }
+            
+            if (carbsDeviation >= severeDeviation) {
+                if (macroRatio.getCarbohydratesPercentage() < targetConfig.getCarbsMin()) {
+                    suggestions.add(String.format("碳水化合物摄入严重不足（当前%.0f%%，目标范围%.0f%%-%.0f%%）",
+                            macroRatio.getCarbohydratesPercentage() * 100,
+                            targetConfig.getCarbsMin() * 100,
+                            targetConfig.getCarbsMax() * 100));
+                } else {
+                    suggestions.add(String.format("碳水化合物摄入严重超标（当前%.0f%%，目标范围%.0f%%-%.0f%%）",
+                            macroRatio.getCarbohydratesPercentage() * 100,
+                            targetConfig.getCarbsMin() * 100,
+                            targetConfig.getCarbsMax() * 100));
+                }
+            } else if (carbsDeviation >= moderateDeviation) {
+                if (macroRatio.getCarbohydratesPercentage() < targetConfig.getCarbsMin()) {
+                    suggestions.add(String.format("碳水化合物摄入略低（当前%.0f%%，目标范围%.0f%%-%.0f%%）",
+                            macroRatio.getCarbohydratesPercentage() * 100,
+                            targetConfig.getCarbsMin() * 100,
+                            targetConfig.getCarbsMax() * 100));
+                } else {
+                    suggestions.add(String.format("碳水化合物摄入略高（当前%.0f%%，目标范围%.0f%%-%.0f%%）",
+                            macroRatio.getCarbohydratesPercentage() * 100,
+                            targetConfig.getCarbsMin() * 100,
+                            targetConfig.getCarbsMax() * 100));
+                }
+            }
+            
+            if (fatDeviation >= severeDeviation) {
+                if (macroRatio.getFatPercentage() < targetConfig.getFatMin()) {
+                    suggestions.add(String.format("脂肪摄入严重不足（当前%.0f%%，目标范围%.0f%%-%.0f%%）",
+                            macroRatio.getFatPercentage() * 100,
+                            targetConfig.getFatMin() * 100,
+                            targetConfig.getFatMax() * 100));
+                } else {
+                    suggestions.add(String.format("脂肪摄入严重超标（当前%.0f%%，目标范围%.0f%%-%.0f%%）",
+                            macroRatio.getFatPercentage() * 100,
+                            targetConfig.getFatMin() * 100,
+                            targetConfig.getFatMax() * 100));
+                }
+            } else if (fatDeviation >= moderateDeviation) {
+                if (macroRatio.getFatPercentage() < targetConfig.getFatMin()) {
+                    suggestions.add(String.format("脂肪摄入略低（当前%.0f%%，目标范围%.0f%%-%.0f%%）",
+                            macroRatio.getFatPercentage() * 100,
+                            targetConfig.getFatMin() * 100,
+                            targetConfig.getFatMax() * 100));
+                } else {
+                    suggestions.add(String.format("脂肪摄入略高（当前%.0f%%，目标范围%.0f%%-%.0f%%）",
+                            macroRatio.getFatPercentage() * 100,
+                            targetConfig.getFatMin() * 100,
+                            targetConfig.getFatMax() * 100));
+                }
+            }
+            
+            if (!suggestions.isEmpty()) {
+                feedback.append("建议：");
+                feedback.append(String.join("；", suggestions));
+                feedback.append("。");
+            } else {
+                feedback.append("宏量营养素比例良好：蛋白质");
+                feedback.append(Math.round(macroRatio.getProteinPercentage() * 100));
+                feedback.append("%，脂肪");
+                feedback.append(Math.round(macroRatio.getFatPercentage() * 100));
+                feedback.append("%，碳水");
+                feedback.append(Math.round(macroRatio.getCarbohydratesPercentage() * 100));
+                feedback.append("%，符合您的");
+                feedback.append(getGoalText(goal));
+                feedback.append("目标。");
+            }
+        }
         
         return feedback.toString();
     }
 
+    private double calculateDeviation(double actual, double min, double max) {
+        if (actual >= min && actual <= max) {
+            return 0.0;
+        }
+        if (actual < min) {
+            return min - actual;
+        }
+        return actual - max;
+    }
+
+    private String getGoalText(User.FitnessGoal goal) {
+        return switch (goal) {
+            case FAT_LOSS -> "减脂";
+            case MUSCLE_GAIN -> "增肌";
+            case BALANCED -> "均衡";
+        };
+    }
+
     public String checkGoalAlignment(MacroRatio macroRatio, User.FitnessGoal goal) {
-        StringBuilder alignment = new StringBuilder();
+        if (macroRatio == null) {
+            return "无法评估目标匹配情况";
+        }
         
-        switch (goal) {
-            case FAT_LOSS:
-                alignment.append("减脂目标：");
-                if (macroRatio.getProteinPercentage() >= 0.30) {
-                    alignment.append("蛋白质摄入充足，");
-                } else {
-                    alignment.append("建议增加蛋白质摄入，");
-                }
-                if (macroRatio.getCarbohydratesPercentage() <= 0.40) {
-                    alignment.append("碳水控制良好。");
-                } else {
-                    alignment.append("建议减少碳水摄入。");
-                }
-                break;
-                
-            case MUSCLE_GAIN:
-                alignment.append("增肌目标：");
-                if (macroRatio.getCarbohydratesPercentage() >= 0.40) {
-                    alignment.append("碳水摄入充足，");
-                } else {
-                    alignment.append("建议增加碳水摄入，");
-                }
-                if (macroRatio.getProteinPercentage() >= 0.25) {
-                    alignment.append("蛋白质摄入良好。");
-                } else {
-                    alignment.append("建议增加蛋白质摄入。");
-                }
-                break;
-                
-            case BALANCED:
-            default:
-                alignment.append("均衡目标：");
-                if (Math.abs(macroRatio.getProteinPercentage() - 0.25) < 0.10) {
-                    alignment.append("蛋白质比例适中，");
-                } else {
-                    alignment.append("建议调整蛋白质摄入，");
-                }
-                if (Math.abs(macroRatio.getCarbohydratesPercentage() - 0.45) < 0.10) {
-                    alignment.append("碳水比例适中。");
-                } else {
-                    alignment.append("建议调整碳水摄入。");
-                }
-                break;
+        StringBuilder alignment = new StringBuilder();
+        HealthScoreProperties.TargetConfig targetConfig = getTargetConfig(goal);
+        
+        alignment.append(getGoalText(goal)).append("目标：");
+        
+        boolean proteinGood = isWithinRange(macroRatio.getProteinPercentage(), 
+                targetConfig.getProteinMin(), targetConfig.getProteinMax());
+        boolean carbsGood = isWithinRange(macroRatio.getCarbohydratesPercentage(),
+                targetConfig.getCarbsMin(), targetConfig.getCarbsMax());
+        boolean fatGood = isWithinRange(macroRatio.getFatPercentage(),
+                targetConfig.getFatMin(), targetConfig.getFatMax());
+        
+        if (goal == User.FitnessGoal.FAT_LOSS) {
+            if (proteinGood) {
+                alignment.append("蛋白质摄入充足，");
+            } else if (macroRatio.getProteinPercentage() < targetConfig.getProteinMin()) {
+                alignment.append("建议增加蛋白质摄入（目标范围").append(Math.round(targetConfig.getProteinMin() * 100)).append("%-").append(Math.round(targetConfig.getProteinMax() * 100)).append("%），");
+            } else {
+                alignment.append("蛋白质摄入偏高，");
+            }
+            
+            if (carbsGood) {
+                alignment.append("碳水控制良好。");
+            } else if (macroRatio.getCarbohydratesPercentage() > targetConfig.getCarbsMax()) {
+                alignment.append("建议减少碳水摄入（目标范围").append(Math.round(targetConfig.getCarbsMin() * 100)).append("%-").append(Math.round(targetConfig.getCarbsMax() * 100)).append("%）。");
+            } else {
+                alignment.append("碳水摄入偏低，可适当增加优质碳水。");
+            }
+        } else if (goal == User.FitnessGoal.MUSCLE_GAIN) {
+            if (carbsGood) {
+                alignment.append("碳水摄入充足，");
+            } else if (macroRatio.getCarbohydratesPercentage() < targetConfig.getCarbsMin()) {
+                alignment.append("建议增加碳水摄入（目标范围").append(Math.round(targetConfig.getCarbsMin() * 100)).append("%-").append(Math.round(targetConfig.getCarbsMax() * 100)).append("%），");
+            } else {
+                alignment.append("碳水摄入偏高，");
+            }
+            
+            if (proteinGood) {
+                alignment.append("蛋白质摄入良好，有助于肌肉生长。");
+            } else if (macroRatio.getProteinPercentage() < targetConfig.getProteinMin()) {
+                alignment.append("建议增加蛋白质摄入（目标范围").append(Math.round(targetConfig.getProteinMin() * 100)).append("%-").append(Math.round(targetConfig.getProteinMax() * 100)).append("%），有助于肌肉生长。");
+            } else {
+                alignment.append("蛋白质摄入偏高。");
+            }
+        } else {
+            if (Math.abs(macroRatio.getProteinPercentage() - (targetConfig.getProteinMin() + targetConfig.getProteinMax()) / 2) < 0.05) {
+                alignment.append("蛋白质比例适中，");
+            } else if (macroRatio.getProteinPercentage() < targetConfig.getProteinMin()) {
+                alignment.append("建议增加蛋白质摄入（目标范围").append(Math.round(targetConfig.getProteinMin() * 100)).append("%-").append(Math.round(targetConfig.getProteinMax() * 100)).append("%），");
+            } else {
+                alignment.append("蛋白质比例偏高，");
+            }
+            
+            if (Math.abs(macroRatio.getCarbohydratesPercentage() - (targetConfig.getCarbsMin() + targetConfig.getCarbsMax()) / 2) < 0.05) {
+                alignment.append("碳水比例适中，");
+            } else if (macroRatio.getCarbohydratesPercentage() < targetConfig.getCarbsMin()) {
+                alignment.append("建议增加碳水摄入（目标范围").append(Math.round(targetConfig.getCarbsMin() * 100)).append("%-").append(Math.round(targetConfig.getCarbsMax() * 100)).append("%），");
+            } else {
+                alignment.append("碳水比例偏高，");
+            }
+            
+            if (fatGood) {
+                alignment.append("脂肪比例适中。");
+            } else if (macroRatio.getFatPercentage() < targetConfig.getFatMin()) {
+                alignment.append("建议增加健康脂肪摄入（目标范围").append(Math.round(targetConfig.getFatMin() * 100)).append("%-").append(Math.round(targetConfig.getFatMax() * 100)).append("%）。");
+            } else {
+                alignment.append("脂肪比例偏高，建议控制。");
+            }
         }
         
         return alignment.toString();
     }
 
     public List<FoodReplacement> generateReplacements(MealRecord mealRecord, User user) {
+        Map<String, NutritionData> cache = batchLoadNutritionData(mealRecord);
+        return generateReplacements(mealRecord, user, cache);
+    }
+
+    public List<FoodReplacement> generateReplacements(MealRecord mealRecord, User user, 
+                                                         Map<String, NutritionData> nutritionCache) {
         List<FoodReplacement> replacements = new ArrayList<>();
         
-        Map<String, String> replacementMap = getReplacementMap(user.getFitnessGoal());
+        if (mealRecord == null || CollectionUtils.isEmpty(mealRecord.getItems())) {
+            log.debug("没有用餐项目，返回空替换列表");
+            return replacements;
+        }
         
+        if (user == null) {
+            log.warn("用户信息为空，使用默认均衡目标");
+            user = createDefaultUser();
+        }
+        
+        Optional<ReplacementStrategy> strategyOpt = replacementStrategies.stream()
+                .filter(s -> s.supports(user.getFitnessGoal()))
+                .findFirst();
+        
+        if (strategyOpt.isEmpty()) {
+            log.warn("未找到适配健身目标 {} 的替换策略", user.getFitnessGoal());
+            return replacements;
+        }
+        
+        ReplacementStrategy strategy = strategyOpt.get();
+        log.debug("使用替换策略: {}", strategy.getClass().getSimpleName());
+        
+        Set<String> replacementFoods = new HashSet<>();
         for (MealItem item : mealRecord.getItems()) {
             String foodName = item.getFoodName();
-            String foodNameCn = item.getFoodNameCn();
+            if (foodName == null || foodName.isEmpty()) {
+                continue;
+            }
             
-            if (replacementMap.containsKey(foodName)) {
-                String replacementFood = replacementMap.get(foodName);
-                Optional<NutritionData> originalData = nutritionDataRepository.findByFoodName(foodName);
-                Optional<NutritionData> replacementData = nutritionDataRepository.findByFoodName(replacementFood);
+            Optional<String> replacementOpt = strategy.getReplacementFood(foodName);
+            if (replacementOpt.isEmpty() || replacementFoods.contains(foodName)) {
+                continue;
+            }
+            
+            String replacementFood = replacementOpt.get();
+            replacementFoods.add(foodName);
+            
+            NutritionData originalData = nutritionCache.get(foodName);
+            NutritionData replacementData = nutritionCache.get(replacementFood);
+            
+            if (originalData != null && replacementData != null) {
+                NutritionDifference difference = new NutritionDifference(
+                        roundToOneDecimal(replacementData.getCalories() - originalData.getCalories()),
+                        roundToOneDecimal(replacementData.getProtein() - originalData.getProtein()),
+                        roundToOneDecimal(replacementData.getFat() - originalData.getFat()),
+                        roundToOneDecimal(replacementData.getCarbohydrates() - originalData.getCarbohydrates())
+                );
                 
-                if (originalData.isPresent() && replacementData.isPresent()) {
-                    NutritionDifference difference = new NutritionDifference(
-                            replacementData.get().getCalories() - originalData.get().getCalories(),
-                            replacementData.get().getProtein() - originalData.get().getProtein(),
-                            replacementData.get().getFat() - originalData.get().getFat(),
-                            replacementData.get().getCarbohydrates() - originalData.get().getCarbohydrates()
-                    );
-                    
-                    String reason = generateReplacementReason(originalData.get(), replacementData.get(), user.getFitnessGoal());
-                    
-                    FoodReplacement replacement = new FoodReplacement();
-                    replacement.setOriginalFood(foodNameCn != null ? foodNameCn : foodName);
-                    replacement.setReplacementFood(replacementData.get().getFoodNameCn() != null ? 
-                            replacementData.get().getFoodNameCn() : replacementFood);
-                    replacement.setReason(reason);
-                    replacement.setNutritionDifference(difference);
-                    
-                    replacements.add(replacement);
-                }
+                String reason = strategy.generateReason(originalData, replacementData);
+                
+                FoodReplacement replacement = new FoodReplacement();
+                String originalNameCn = item.getFoodNameCn() != null ? item.getFoodNameCn() : foodName;
+                String replacementNameCn = replacementData.getFoodNameCn() != null ? 
+                        replacementData.getFoodNameCn() : replacementFood;
+                
+                replacement.setOriginalFood(originalNameCn);
+                replacement.setReplacementFood(replacementNameCn);
+                replacement.setReason(reason);
+                replacement.setNutritionDifference(difference);
+                
+                replacements.add(replacement);
             }
         }
         
         return replacements;
     }
 
-    private Map<String, String> getReplacementMap(User.FitnessGoal goal) {
-        Map<String, String> map = new HashMap<>();
-        
-        switch (goal) {
-            case FAT_LOSS:
-                map.put("hamburger", "grilled_salmon");
-                map.put("pizza", "grilled_salmon");
-                map.put("french_fries", "steamed_vegetables");
-                map.put("cheesecake", "frozen_yogurt");
-                map.put("chicken_wings", "grilled_chicken");
-                map.put("hot_dog", "turkey_sandwich");
-                map.put("prime_rib", "filet_mignon");
-                map.put("beef_ribs", "grilled_fish");
-                map.put("peking_duck", "steamed_chicken");
-                break;
-                
-            case MUSCLE_GAIN:
-                map.put("french_fries", "brown_rice");
-                map.put("white_bread", "whole_grain_bread");
-                map.put("cheesecake", "greek_yogurt");
-                map.put("pizza", "grilled_chicken");
-                map.put("hamburger", "steak");
-                break;
-                
-            case BALANCED:
-            default:
-                map.put("hamburger", "grilled_chicken_sandwich");
-                map.put("pizza", "vegetable_pizza");
-                map.put("french_fries", "sweet_potato_fries");
-                map.put("cheesecake", "fruit_salad");
-                map.put("hot_dog", "grilled_sausage");
-                break;
-        }
-        
-        return map;
+    private double roundToOneDecimal(double value) {
+        return Math.round(value * 10.0) / 10.0;
     }
 
-    private String generateReplacementReason(NutritionData original, NutritionData replacement, User.FitnessGoal goal) {
-        StringBuilder reason = new StringBuilder();
-        
-        double calorieDiff = replacement.getCalories() - original.getCalories();
-        double proteinDiff = replacement.getProtein() - original.getProtein();
-        
-        switch (goal) {
-            case FAT_LOSS:
-                if (calorieDiff < 0) {
-                    reason.append("减少").append(Math.abs(calorieDiff)).append("卡路里，");
-                }
-                if (replacement.getHealthRating().compareTo(original.getHealthRating()) > 0) {
-                    reason.append("更健康的选择。");
-                }
-                break;
-                
-            case MUSCLE_GAIN:
-                if (proteinDiff > 0) {
-                    reason.append("增加").append(proteinDiff).append("克蛋白质，");
-                }
-                if (replacement.getCarbohydrates() > original.getCarbohydrates()) {
-                    reason.append("提供更多能量。");
-                }
-                break;
-                
-            case BALANCED:
-            default:
-                if (Math.abs(calorieDiff) > 50) {
-                    if (calorieDiff < 0) {
-                        reason.append("热量更适中，");
-                    }
-                }
-                reason.append("营养更均衡的选择。");
-                break;
-        }
-        
-        if (reason.length() == 0) {
-            reason.append("更符合您的健康目标。");
-        }
-        
-        return reason.toString();
+    private double roundToTwoDecimals(double value) {
+        return Math.round(value * 100.0) / 100.0;
+    }
+
+    private HealthAnalysis createEmptyAnalysis() {
+        HealthAnalysis analysis = new HealthAnalysis();
+        analysis.setHealthScore(50.0);
+        analysis.setFeedback("无法获取用餐信息");
+        analysis.setGoalAlignment("目标匹配情况未知");
+        analysis.setMacroRatio(new MacroRatio(0.0, 0.0, 0.0));
+        analysis.setReplacements(Collections.emptyList());
+        return analysis;
+    }
+
+    private User createDefaultUser() {
+        User user = new User();
+        user.setFitnessGoal(User.FitnessGoal.BALANCED);
+        return user;
     }
 
     public static class HealthAnalysis {
@@ -423,6 +652,8 @@ public class HealthRuleEngine {
         private double proteinPercentage;
         private double fatPercentage;
         private double carbohydratesPercentage;
+
+        public MacroRatio() {}
 
         public MacroRatio(double proteinPercentage, double fatPercentage, double carbohydratesPercentage) {
             this.proteinPercentage = proteinPercentage;
@@ -499,6 +730,8 @@ public class HealthRuleEngine {
         private double proteinDifference;
         private double fatDifference;
         private double carbohydratesDifference;
+
+        public NutritionDifference() {}
 
         public NutritionDifference(double caloriesDifference, double proteinDifference, 
                                     double fatDifference, double carbohydratesDifference) {
